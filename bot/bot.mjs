@@ -113,6 +113,24 @@ const log = (...a) => console.log(new Date().toISOString().slice(0, 19).replace(
 const esc = (s) => String(s).replace(/[<>&"]/g, (c) =>
   ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
 
+// Een jid is bijvoorbeeld 31631068900:12@s.whatsapp.net of 1234567@lid. Voor de
+// logs en het paneel willen we het nummer zonder het apparaatnummer erachter.
+const jidNummer = (jid) => String(jid || '').split('@')[0].split(':')[0];
+
+// Nummers nooit voluit in het paneel of de logs; er kan iemand meekijken.
+const kort = (n) => {
+  const s = jidNummer(n);
+  return s.length > 7 ? `+${s.slice(0, 4)}…${s.slice(-3)}` : s || 'onbekend';
+};
+
+// Wie is dit nummer voor ons? Scheelt turen bij het lezen van de logs.
+function rolVan(jid) {
+  const n = jidNummer(jid);
+  if (n === NUMMER) return CONFIG.naam;
+  if (MEELEZERS.includes(n)) return 'meelezer';
+  return null;
+}
+
 // Elk uur even melden hoeveel ruis er onderdrukt is, zodat je weet dat het leeft
 // en niet denkt dat de bot stil is gevallen.
 setInterval(() => {
@@ -162,10 +180,7 @@ function verzondenLezen() {
   catch { return {}; }
 }
 
-function verzondenBewaren(id, inhoud) {
-  const alles = verzondenLezen();
-  alles[id] = { inhoud, wanneer: Date.now() };
-
+function verzondenSchrijven(alles) {
   // oudste eruit, anders groeit dit bestand 250 dagen lang door
   const ids = Object.keys(alles).sort((a, b) => (alles[b].wanneer || 0) - (alles[a].wanneer || 0));
   const bijgesneden = {};
@@ -175,7 +190,59 @@ function verzondenBewaren(id, inhoud) {
   catch (e) { log('kon verzonden bericht niet bewaren:', e.message); }
 }
 
+function verzondenBewaren(id, inhoud, extra = {}) {
+  const alles = verzondenLezen();
+  alles[id] = { inhoud, wanneer: Date.now(), status: STATUS.PENDING, ...extra };
+  verzondenSchrijven(alles);
+}
+
+// ---- afleverbewijs -------------------------------------------------------
+//
+// Eén vinkje in de chat betekent: WhatsApp heeft het bericht aangenomen, maar de
+// telefoon van de ontvanger heeft het nog niet opgehaald en ontsleuteld. Twee
+// vinkjes betekent afgeleverd. Dat verschil is het enige harde bewijs dat er
+// werkelijk iets bij hem is aangekomen, en dat wil je kunnen zien zonder het te
+// hoeven vragen.
+//
+// WhatsApp stuurt die bevestigingen terug als 'messages.update'. We schrijven ze
+// bij het verstuurde bericht, zodat het paneel per dag kan laten zien hoe ver het
+// gekomen is.
+
+const STATUS = { PENDING: 1, SERVER_ACK: 2, AFGELEVERD: 3, GELEZEN: 4, GESPEELD: 5 };
+const STATUS_NAAM = {
+  1: 'wacht', 2: 'één vinkje', 3: 'afgeleverd', 4: 'gelezen', 5: 'gelezen',
+};
+
+function statusBijwerken(id, status) {
+  const alles = verzondenLezen();
+  const rij = alles[id];
+  if (!rij) return null;
+  if ((rij.status || 0) >= status) return null;    // nooit terug in de tijd
+  rij.status = status;
+  rij['t' + status] = Date.now();
+  verzondenSchrijven(alles);
+  return rij;
+}
+
+// Berichten naar de hoofdontvanger die nog niet afgeleverd zijn, oudste eerst.
+function nietAfgeleverd(ouderDanMinuten = 0) {
+  const grens = Date.now() - ouderDanMinuten * 60000;
+  return Object.entries(verzondenLezen())
+    .filter(([, r]) => r.ontvanger === NUMMER
+      && (r.status || 0) < STATUS.AFGELEVERD
+      && (r.wanneer || 0) <= grens)
+    .map(([id, r]) => ({ id, ...r }))
+    .sort((a, b) => (a.wanneer || 0) - (b.wanneer || 0));
+}
+
 let retryTeller = 0;
+
+// Wie vraagt er om herhalingen? Komt dat van de telefoon van de ontvanger, dan
+// is hij online en ontvangt hij wel, maar kan hij niet ontsleutelen. Komt het van
+// een meelezer, dan zegt het niets over Arie. Zonder dit onderscheid weet je niet
+// welk probleem je aan het oplossen bent.
+const retryPer = new Map();
+let afleveringGemeld = new Set();
 
 const LEEG = { ontvanger: null, verstuurd: [], laatstVerstuurd: null, aantal: 0 };
 let wisselGemeld = false;
@@ -248,15 +315,15 @@ function berichtVoorVandaag() {
   return { bericht: b, tekst, dagen, datum: vandaag };
 }
 
-async function meldAanJezelf(tekst) {
+async function meldAanJezelf(tekst, opties = {}) {
   if (!NTFY) return;
 
   const payload = JSON.stringify({
     topic: NTFY,
-    title: 'Verstuurd naar ' + CONFIG.naam,
+    title: opties.titel || 'Verstuurd naar ' + CONFIG.naam,
     message: tekst,
-    tags: ['white_check_mark'],
-    priority: 2,
+    tags: opties.tags || ['white_check_mark'],
+    priority: opties.priority || 2,
   });
 
   // Drie pogingen. Dit is de enige manier waarop jij ziet dat het gelukt is, dus
@@ -285,19 +352,48 @@ async function meldAanJezelf(tekst) {
 //
 // Dit gebeurt altijd ná het wegschrijven van de stand: mislukt een kopie, dan mag dat
 // er nooit voor zorgen dat het bericht naar de hoofdontvanger opnieuw wordt verstuurd.
-async function stuurKopieen(tekst, kop) {
+async function stuurKopieen(tekst, kop, dag = null) {
   for (const mee of MEELEZERS) {
     if (!verbonden) { log(`geen verbinding, kopie naar ${mee} overgeslagen`); continue; }
     try {
       await new Promise((r) => setTimeout(r, 2000));
       const kopie = await sok.sendMessage(mee + '@s.whatsapp.net', { text: tekst });
-      if (kopie?.key?.id && kopie.message) verzondenBewaren(kopie.key.id, kopie.message);
+      if (kopie?.key?.id && kopie.message) {
+        verzondenBewaren(kopie.key.id, kopie.message, { dag, ontvanger: mee });
+      }
       log(`kopie verstuurd naar ${mee}`);
     } catch (e) {
       log(`kopie naar ${mee} mislukt (${CONFIG.naam} heeft het bericht wel): ${e.message}`);
     }
   }
   await meldAanJezelf(`${kop}\n\n${tekst}`);
+}
+
+// Waarschuwt als een bericht na een uur nog niet op zijn toestel is aangekomen.
+//
+// Dit is het gat waardoor het drie dagen onopgemerkt kon misgaan: de bot meldde
+// "verstuurd" en daar bleef het bij, terwijl één vinkje betekent dat WhatsApp het
+// alleen heeft aangenomen. Nu hoor je het dezelfde dag.
+const ALARM_NA = Number(process.env.ALARM_NA_MINUTEN ?? 60);
+
+async function controleerAflevering() {
+  if (!ALARM_NA) return;
+
+  const open = nietAfgeleverd(ALARM_NA).filter((r) => !afleveringGemeld.has(r.id));
+  if (!open.length) return;
+
+  for (const r of open) afleveringGemeld.add(r.id);
+
+  const dagen = open.map((r) => r.dag).filter((d) => d != null);
+  const wat = dagen.length ? `dag ${dagen.join(', ')}` : `${open.length} bericht(en)`;
+
+  log(`WAARSCHUWING: ${wat} staat na ${ALARM_NA} minuten nog op één vinkje bij ${CONFIG.naam}`);
+  await meldAanJezelf(
+    `${wat} is wel verstuurd, maar staat na ${ALARM_NA} minuten nog op één vinkje.\n\n` +
+    `Zijn telefoon heeft het bericht dus niet opgehaald. Open het paneel en kijk bij ` +
+    `"Volledige controle". Helpt dat niet, gebruik dan "alle sessies opnieuw opbouwen".`,
+    { titel: `Niet aangekomen bij ${CONFIG.naam}`, tags: ['warning'], priority: 4 }
+  );
 }
 
 // Gooit de versleutelde sessie met één ontvanger weg, zodat de volgende verzending
@@ -309,11 +405,22 @@ async function stuurKopieen(tekst, kop) {
 //
 // Alleen bestanden die met session- beginnen én dit nummer bevatten gaan eruit.
 // creds.json blijft staan: dat is de koppeling zelf, en die willen we niet kwijt.
-function nieuweSessie(nummer) {
+// LET OP: sinds WhatsApp met verborgen identiteiten (lid) werkt, staat een sessie
+// niet altijd meer onder het telefoonnummer. Dan heet het bestand session-<lid>.<n>.json
+// en vindt een zoekopdracht op het nummer niets - de knop deed dan niets, terwijl de
+// log net zo vrolijk meldde dat er niets te vinden was. Met alles=true gooien we
+// daarom iedere sessie weg. creds.json blijft staan, dus de koppeling blijft geldig;
+// alleen de sleutels per gesprek worden opnieuw opgebouwd.
+function sessieBestanden() {
+  try { return readdirSync(AUTH).filter((n) => n.startsWith('session-')); }
+  catch { return []; }
+}
+
+function nieuweSessie(nummer, alles = false) {
   let weg = [];
   try {
-    for (const naam of readdirSync(AUTH)) {
-      if (naam.startsWith('session-') && naam.includes(nummer)) {
+    for (const naam of sessieBestanden()) {
+      if (alles || naam.includes(nummer)) {
         rmSync(join(AUTH, naam), { force: true });
         weg.push(naam);
       }
@@ -322,8 +429,15 @@ function nieuweSessie(nummer) {
     log('sessie opschonen mislukt:', e.message);
     return { weg: [], fout: e.message };
   }
-  if (weg.length) log(`sessie met ${nummer} weggegooid (${weg.length} bestand(en)); de volgende verzending zet een nieuwe op`);
-  else log(`geen sessiebestanden gevonden voor ${nummer}; misschien was hij er al niet`);
+
+  if (alles) {
+    log(`alle ${weg.length} gesprekssessie(s) weggegooid; iedere ontvanger krijgt een verse sleuteluitwisseling`);
+  } else if (weg.length) {
+    log(`sessie met ${nummer} weggegooid (${weg.length} bestand(en)); de volgende verzending zet een nieuwe op`);
+  } else {
+    log(`geen sessiebestand gevonden dat ${nummer} bevat, terwijl er ${sessieBestanden().length} sessie(s) staan`);
+    log('waarschijnlijk staat zijn sessie onder een verborgen identiteit (lid); gebruik "alles opnieuw"');
+  }
   return { weg };
 }
 
@@ -334,6 +448,15 @@ function nieuweSessie(nummer) {
 // verstuurd staan niet in dat logboek, en juist die wil je opnieuw kunnen sturen.
 function rijenVerstuurd(s) {
   const perDag = new Map((s.historie || []).map((h) => [h.dag, h]));
+
+  // Hoogste teruggemelde status per dag, alleen voor de hoofdontvanger. Een dag kan
+  // meerdere keren verstuurd zijn; dan telt de beste uitkomst.
+  const statusPerDag = new Map();
+  for (const r of Object.values(verzondenLezen())) {
+    if (r.ontvanger !== NUMMER || r.dag == null) continue;
+    statusPerDag.set(r.dag, Math.max(statusPerDag.get(r.dag) || 0, r.status || 0));
+  }
+
   return [...(s.verstuurd || [])]
     .sort((a, b) => a - b)          // laagste dagnummer is het meest recente bericht
     .map((dag) => {
@@ -342,9 +465,20 @@ function rijenVerstuurd(s) {
       return {
         dag,
         wanneer: h?.wanneer || null,
+        status: statusPerDag.has(dag) ? statusPerDag.get(dag) : null,
         eersteRegel: h?.eersteRegel || (b ? b.tekst.split(/\r?\n/).filter(Boolean)[1] : ''),
       };
     });
+}
+
+// Hoeveel van de berichten naar de hoofdontvanger zijn werkelijk op zijn toestel
+// aangekomen? Alleen berichten waarvan we een terugmelding kunnen hebben tellen mee;
+// berichten van voor deze versie weten we niets van.
+function afleverStand() {
+  const eigen = Object.values(verzondenLezen()).filter((r) => r.ontvanger === NUMMER);
+  const afgeleverd = eigen.filter((r) => (r.status || 0) >= STATUS.AFGELEVERD).length;
+  const gelezen = eigen.filter((r) => (r.status || 0) >= STATUS.GELEZEN).length;
+  return { totaal: eigen.length, afgeleverd, gelezen };
 }
 
 function startPaneel() {
@@ -383,7 +517,7 @@ function startPaneel() {
     // aankomen maar onleesbaar blijven bij de ontvanger.
     if (url.pathname === '/nieuwe-sessie' && req.method === 'POST') {
       const dag = Number(url.searchParams.get('dag'));
-      nieuweSessie(NUMMER);
+      nieuweSessie(NUMMER, url.searchParams.get('alles') === '1');
       const st = stand();
       if (Number.isInteger(dag) && st.verstuurd.includes(dag)) {
         bewaarStand({ ...st, verstuurd: st.verstuurd.filter((d) => d !== dag) });
@@ -408,10 +542,63 @@ function startPaneel() {
         const kop = `dag ${dag}` + (typeof b.dienstenTeGaan === 'number'
           ? `, nog ${b.dienstenTeGaan} diensten` : '') + ' (kopie, niet opnieuw naar ' + CONFIG.naam + ')';
         log(`kopie van dag ${dag} gevraagd via het paneel`);
-        stuurKopieen(tekst, kop).catch((e) => log('kopie mislukt:', e.message));
+        stuurKopieen(tekst, kop, dag).catch((e) => log('kopie mislukt:', e.message));
       }
       res.writeHead(302, { Location: '/?k=' + encodeURIComponent(PANEL_TOKEN) });
       res.end();
+      return;
+    }
+
+    // Diagnose. Hier staat wat WhatsApp zelf over de ontvanger zegt, hoe zijn
+    // sessie bij ons heet en wat er van elk bericht is teruggemeld. Als er iets
+    // niet aankomt is dit de pagina waar je begint.
+    if (url.pathname === '/controle') {
+      const regels = [];
+
+      regels.push(`ontvanger        ${kort(NUMMER)}`);
+      regels.push(`verbonden        ${verbonden ? 'ja' : 'nee'}`);
+
+      if (verbonden) {
+        try {
+          const [ie] = await sok.onWhatsApp(NUMMER);
+          regels.push(`bij WhatsApp     ${ie?.exists
+            ? `bestaat, jid ${kort(ie.jid)}${ie.lid ? `, verborgen id ${kort(ie.lid)}` : ''}`
+            : 'BESTAAT NIET - dit nummer heeft geen WhatsApp'}`);
+        } catch (e) {
+          regels.push(`bij WhatsApp     kon niet opgevraagd worden (${e.message})`);
+        }
+      }
+
+      const sessies = sessieBestanden();
+      regels.push(`sessiebestanden  ${sessies.length}`);
+      for (const naam of sessies) {
+        const kern = naam.replace(/^session-/, '').replace(/\.json$/, '');
+        const nr = jidNummer(kern);
+        const rol = rolVan(nr);
+        regels.push(`                 ${kort(nr)}${rol ? ` (${rol})` : ''}${/lid/i.test(kern) || nr.length < 11 ? ' [verborgen identiteit]' : ''}`);
+      }
+
+      regels.push('');
+      regels.push('herhalingsverzoeken per apparaat:');
+      if (retryPer.size) for (const [wie, n] of retryPer) regels.push(`                 ${wie}: ${n}`);
+      else regels.push('                 geen sinds de laatste herstart');
+
+      regels.push('');
+      regels.push('teruggemeld per bericht (nieuwste eerst):');
+      const alles = Object.entries(verzondenLezen())
+        .sort((a, b) => (b[1].wanneer || 0) - (a[1].wanneer || 0));
+      for (const [, r] of alles.slice(0, 40)) {
+        const rol = rolVan(r.ontvanger) || kort(r.ontvanger);
+        const wanneer = r.wanneer ? new Date(r.wanneer).toISOString().slice(0, 16).replace('T', ' ') : '?';
+        regels.push(`                 dag ${String(r.dag ?? '?').padStart(3)}  ${rol.padEnd(10)}  ${wanneer}  ${STATUS_NAAM[r.status] || 'niets teruggemeld'}`);
+      }
+
+      const open = nietAfgeleverd();
+      regels.push('');
+      regels.push(`niet afgeleverd bij ${CONFIG.naam}: ${open.length} bericht(en)`);
+
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Robots-Tag': 'noindex' });
+      res.end(regels.join('\n') + '\n');
       return;
     }
 
@@ -452,13 +639,34 @@ ${qrSvg ? `<div class="kaart"><b>Scan met WhatsApp</b><p style="opacity:.7;font-
   <dt>klaar om te versturen</dt><dd>${rij.length
     ? `${rij.length} bericht${rij.length === 1 ? '' : 'en'} &mdash; dag ${rij.join(', ')}` : 'niets, alles is bij'}</dd>
   <dt>laatst verstuurd</dt><dd>${s.laatstVerstuurd || 'nog niets'}</dd>
+  <dt>afgeleverd op zijn telefoon</dt><dd>${(() => {
+    const a = afleverStand();
+    if (!a.totaal) return 'nog niets bijgehouden';
+    const kleur = a.afgeleverd ? '' : ' style="color:#d4573d"';
+    return `<span${kleur}>${a.afgeleverd} van ${a.totaal}</span>`
+      + (a.gelezen ? ` &middot; ${a.gelezen} gelezen` : '')
+      + (a.afgeleverd ? '' : ' &mdash; alles staat op één vinkje');
+  })()}</dd>
   <dt>heropgevraagd door WhatsApp</dt><dd>${retryTeller}${retryTeller ? ' &mdash; en opnieuw geleverd' : ''}</dd>
+  ${retryPer.size ? `<dt>herhalingen per apparaat</dt><dd style="font-weight:400;font-size:.9rem">${
+    [...retryPer].map(([wie, n]) => `${esc(wie)}: ${n}`).join('<br>')}</dd>` : ''}
   <dt>berichten in de opslag</dt><dd>${Object.keys(verzondenLezen()).length}</dd>
   <dt>totaal verstuurd</dt><dd>${s.aantal || 0}</dd>
   <dt>verstuurt om</dt><dd>${String(UUR).padStart(2, '0')}:${String(MINUUT).padStart(2, '0')} (${TZ})</dd>
   <dt>ontvanger</dt><dd>+${NUMMER.slice(0, 4)}&hellip;${NUMMER.slice(-3)}</dd>
   ${MEELEZERS.length ? `<dt>kopie ook naar</dt><dd>${MEELEZERS.map((n) => '+' + n.slice(0, 4) + '&hellip;' + n.slice(-3)).join(', ')}</dd>` : ''}
 </dl></div>
+<div class="kaart"><dt>als er niets aankomt</dt>
+<p style="font-size:.9rem;margin:.4rem 0">Eén vinkje betekent: WhatsApp heeft het bericht aangenomen, maar zijn
+telefoon heeft het niet opgehaald. Twee vinkjes betekent afgeleverd. Hierboven staat wat WhatsApp
+zelf heeft teruggemeld, dus dat kun je nakijken zonder het te vragen.</p>
+<p style="margin:.4rem 0"><a href="/controle?k=${encodeURIComponent(PANEL_TOKEN)}">Volledige controle openen</a>
+<span style="opacity:.6;font-size:.85rem">&mdash; staat zijn nummer nog bij WhatsApp, onder welke sessie, en wat er per bericht is teruggemeld</span></p>
+<form method="post" action="/nieuwe-sessie?k=${encodeURIComponent(PANEL_TOKEN)}&amp;alles=1" style="margin:.75rem 0 0">
+  <button type="submit" style="font:inherit;font-size:.85rem;padding:.4rem .7rem;border:1px solid #d4573d;border-radius:8px;background:none;color:#d4573d;cursor:pointer">alle sessies opnieuw opbouwen</button>
+  <span style="opacity:.6;font-size:.8rem;display:block;margin-top:.3rem">Gooit de sleutels van álle gesprekken weg, niet alleen die van ${esc(CONFIG.naam)}.
+  Nodig als zijn sessie onder een verborgen identiteit staat en de knop per dag niets vindt. De koppeling met je telefoon blijft geldig.</span>
+</form></div>
 ${(s.verstuurd || []).length ? `<div class="kaart"><dt>werkelijk verstuurd</dt>
 <p style="font-size:.8rem;opacity:.6;margin:.3rem 0 .1rem"><b>alleen ik</b> stuurt de tekst naar de meelezers, ${esc(CONFIG.naam)} krijgt niets.
 <b>opnieuw</b> stuurt hem naar iedereen.
@@ -467,7 +675,14 @@ gebruik die als hij bij hem onleesbaar blijft ("Wachten op dit bericht" of "Dit 
 <table style="width:100%;border-collapse:collapse;font-size:.9rem;margin-top:.5rem">
 ${rijenVerstuurd(s).map((h) => `<tr>
   <td style="padding:.3rem .5rem .3rem 0;font-weight:700;white-space:nowrap">dag ${h.dag}</td>
-  <td style="padding:.3rem .5rem;opacity:.6;white-space:nowrap;font-size:.8rem">${h.wanneer ? h.wanneer + ' UTC' : 'tijdstip niet vastgelegd'}</td>
+  <td style="padding:.3rem .5rem;white-space:nowrap;font-size:.8rem">
+    <span style="opacity:.6">${h.wanneer ? h.wanneer + ' UTC' : 'tijdstip niet vastgelegd'}</span><br>
+    ${h.status == null
+      ? '<span style="opacity:.4">niets teruggemeld</span>'
+      : h.status >= STATUS.AFGELEVERD
+        ? `<span style="color:#0e6b4f">&#10003;&#10003; ${STATUS_NAAM[h.status]}</span>`
+        : `<span style="color:#d4573d">&#10003; ${STATUS_NAAM[h.status]}</span>`}
+  </td>
   <td style="padding:.3rem 0;opacity:.85">${String(h.eersteRegel).replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]))}</td>
   <td style="padding:.3rem 0 .3rem .5rem;text-align:right;white-space:nowrap">
     ${MEELEZERS.length ? `<form method="post" action="/kopie?k=${encodeURIComponent(PANEL_TOKEN)}&amp;dag=${h.dag}" style="display:inline;margin:0"><button type="submit" title="Alleen naar de meelezers, ${esc(CONFIG.naam)} krijgt niets" style="font:inherit;font-size:.75rem;padding:.2rem .5rem;border:1px solid currentColor;border-radius:6px;background:none;color:inherit;opacity:.6;cursor:pointer">alleen ik</button></form>` : ''}
@@ -520,17 +735,45 @@ async function verbind() {
     // kon ontsleutelen. Zonder dit blijft daar "Wachten op dit bericht" staan.
     getMessage: async (key) => {
       const bewaard = verzondenLezen()[key.id];
+
+      // participant is het apparaat dat het niet kon ontsleutelen, remoteJid de chat.
+      const vrager = key.participant || key.remoteJid;
+      const rol = rolVan(vrager);
+      const wie = kort(vrager) + (rol ? ` (${rol})` : '');
+      retryPer.set(wie, (retryPer.get(wie) || 0) + 1);
+
       if (bewaard) {
         retryTeller++;
-        log(`WhatsApp vroeg bericht ${key.id} opnieuw op; teruggestuurd uit de opslag`);
+        log(`herhaling gevraagd door ${wie}${bewaard.dag != null ? ` voor dag ${bewaard.dag}` : ''}; teruggestuurd uit de opslag`);
         return bewaard.inhoud;
       }
-      log(`WhatsApp vroeg bericht ${key.id} opnieuw op, maar dat zit niet meer in de opslag`);
+      log(`herhaling gevraagd door ${wie} voor bericht ${key.id}, maar dat zit niet meer in de opslag`);
       return undefined;
     },
   });
 
   sok.ev.on('creds.update', saveCreds);
+
+  // De vinkjes. Hier komt binnen wat WhatsApp terugmeldt over onze eigen berichten:
+  // aangenomen door de server, afgeleverd op het toestel, gelezen.
+  sok.ev.on('messages.update', (updates) => {
+    for (const u of updates || []) {
+      const status = u.update?.status;
+      const id = u.key?.id;
+      if (!id || typeof status !== 'number') continue;
+
+      const rij = statusBijwerken(id, status);
+      if (!rij) continue;
+
+      const wat = STATUS_NAAM[status] || `status ${status}`;
+      const rol = rolVan(rij.ontvanger);
+      log(`dag ${rij.dag ?? '?'} naar ${kort(rij.ontvanger)}${rol ? ` (${rol})` : ''}: ${wat}`);
+
+      // Afgeleverd bij de hoofdontvanger is het moment waarop je weet dat het goed
+      // is gegaan. Zat er een waarschuwing over dit bericht uit, dan is die voorbij.
+      if (status >= STATUS.AFGELEVERD && rij.ontvanger === NUMMER) afleveringGemeld.delete(id);
+    }
+  });
 
   sok.ev.on('connection.update', async (u) => {
     const { connection, lastDisconnect, qr } = u;
@@ -643,7 +886,9 @@ async function probeerTeVersturen(negeerTijd = false) {
       if (!o) { log(`geen bericht voor dag ${dag}, overgeslagen`); continue; }
 
       const verzonden = await sok.sendMessage(NUMMER + '@s.whatsapp.net', { text: o.tekst });
-      if (verzonden?.key?.id && verzonden.message) verzondenBewaren(verzonden.key.id, verzonden.message);
+      if (verzonden?.key?.id && verzonden.message) {
+        verzondenBewaren(verzonden.key.id, verzonden.message, { dag, ontvanger: NUMMER });
+      }
 
       const kop = `dag ${dag}` + (typeof o.bericht.dienstenTeGaan === 'number'
         ? `, nog ${o.bericht.dienstenTeGaan} diensten` : '');
@@ -669,7 +914,7 @@ async function probeerTeVersturen(negeerTijd = false) {
         historie: [regel, ...(s.historie || [])].slice(0, 10),
       });
 
-      await stuurKopieen(o.tekst, kop);
+      await stuurKopieen(o.tekst, kop, dag);
 
       // Even wachten tussen inhaalberichten. Een reeks in één seconde ziet er
       // voor WhatsApp uit als een bot, en dat is precies wat we niet willen.
@@ -716,6 +961,10 @@ if (NUMMER_OK) {
 if (NUMMER_OK && !ALLEEN_KOPPELEN && !NU) {
   // elke minuut kijken of het tijd is. Goedkoop, en overleeft een herstart netjes.
   setInterval(() => { probeerTeVersturen().catch((e) => log('fout:', e.message)); }, 60000);
+
+  // Elk kwartier nakijken of alles wat de deur uit is ook werkelijk is aangekomen.
+  setInterval(() => { controleerAflevering().catch((e) => log('afleverkontrole mislukt:', e.message)); }, 900000);
+
   log(`wachtend tot ${String(UUR).padStart(2, '0')}:${String(MINUUT).padStart(2, '0')}`);
 }
 

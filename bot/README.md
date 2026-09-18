@@ -279,6 +279,45 @@ het volume, en geeft `getMessage` mee die daaruit leest. Op het statuspaneel zie
 **heropgevraagd door WhatsApp** hoe vaak dat gebeurd is. Staat daar een getal boven nul,
 dan doet dit precies zijn werk.
 
+## Eerst de vinkjes lezen
+
+Dit is de snelste manier om te bepalen wát er mis is, en het scheelt een hoop gokken.
+
+| wat je ziet | wat het betekent |
+|---|---|
+| **één vinkje** | WhatsApp heeft het bericht aangenomen, maar zijn telefoon heeft het niet opgehaald en ontsleuteld |
+| **twee vinkjes** | afgeleverd op zijn toestel |
+| **twee vinkjes plus een grijs blok** | afgeleverd, maar zijn toestel kan het niet ontsleutelen |
+
+Het paneel houdt dit nu zelf bij. WhatsApp meldt die bevestigingen terug als
+`messages.update`, en die schrijven we bij het verstuurde bericht. Op het paneel staat
+daarom per dag `✓✓ afgeleverd` of `✓ één vinkje`, en bovenaan **afgeleverd op zijn
+telefoon: x van y**. Je kunt dus nakijken of er iets is aangekomen zonder het te vragen.
+
+**Blijft een bericht een uur op één vinkje staan, dan krijg je een ntfy-melding.** Zet dat
+af of anders met `ALARM_NA_MINUTEN` (0 is uit). Dit was het gat waardoor het drie dagen
+onopgemerkt kon misgaan: de bot meldde "verstuurd" en daar bleef het bij.
+
+Op `/controle?k=<token>` staat de volledige diagnose: of het nummer nog bij WhatsApp
+bestaat, onder welke sessie het bij ons staat, welke apparaten om herhalingen vragen en
+wat er van elk bericht is teruggemeld.
+
+### Één vinkje én herhalingsverzoeken tegelijk
+
+Die combinatie is geen tegenspraak maar juist een aanwijzing. Herhalingsverzoeken komen
+van het toestel van de ontvanger, dus dan is hij online en ontvangt hij het bericht wel.
+Een afleverbevestiging stuurt WhatsApp pas ná geslaagde ontsleuteling. Zijn toestel
+ontvangt dus wél, kan níet ontsleutelen, vraagt het opnieuw op, en dat vinkje komt nooit.
+
+Baileys probeert daar zelf al iets tegen: bij elk herhalingsverzoek forceert het een
+nieuwe sessie (`assertSessions([participant], true)`). Blijft het dan nog mislukken, dan
+zit het foute sleutelmateriaal aan zijn kant. Na `maxMsgRetryCount` (standaard 5) geeft
+WhatsApp het per bericht op.
+
+Kijk daarom op `/controle` bij **herhalingsverzoeken per apparaat**: staat daar zijn
+nummer, dan is dit het geval. Staat er alleen een meelezer, dan zegt de teller niets
+over Arie.
+
 ## Als de berichten bij Arie onleesbaar blijven
 
 Symptoom: bij hem staat *"Wachten op dit bericht"* of *"Dit bericht is verwijderd"*, terwijl
@@ -292,6 +331,15 @@ volgende verzending doet dan een verse sleuteluitwisseling.
 `creds.json` blijft staan, dus je hoeft niet opnieuw te koppelen. Alleen bestanden die met
 `session-` beginnen en dat nummer bevatten gaan eruit; sessies met andere ontvangers
 blijven intact.
+
+**Let op: die knop kan niets vinden.** Sinds WhatsApp met verborgen identiteiten (lid)
+werkt, staat een sessie niet altijd meer onder het telefoonnummer. Dan heet het bestand
+`session-<lid>.<n>.json` en vindt zoeken op het nummer niets, terwijl er wel sessies
+staan. In de logs zie je dan hoeveel sessiebestanden er wél zijn. Gebruik in dat geval
+**alle sessies opnieuw opbouwen** op het paneel: dat gooit de sleutels van álle gesprekken
+weg. De koppeling met je telefoon blijft geldig, alleen de sleutels per gesprek worden
+opnieuw opgebouwd. Op `/controle` staat onder **sessiebestanden** welke er zijn en welke
+onder een verborgen identiteit staan.
 
 Hoe je vaststelt dat het hier om gaat: kijk of de kopie naar de meelezer wel leesbaar is.
 Zelfde bot, zelfde seconde, andere ontvanger. Komt die wel goed aan, dan zit het probleem
