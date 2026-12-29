@@ -67,6 +67,8 @@ export default async function handler(req, res) {
     await wacht(PAUZE);
     stand = await vraagBot(CONFIG.botUrl);
   }
+  // Zichtbaar in de logs van Vercel; zo is na te kijken dat de controle echt draait.
+  console.log(`controle dag ${dag}: ${stand.verstuurd === true ? 'bot heeft verstuurd' : stand.fout || 'niet verstuurd'}`);
   if (stand.verstuurd === true) { res.status(200).json({ dag, melding: false, reden: 'bot heeft verstuurd' }); return; }
 
   const reden = stand.fout || (stand.verbonden ? 'bot is verbonden, maar verstuurt niet' : 'bot heeft geen verbinding met WhatsApp');
