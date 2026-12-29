@@ -348,12 +348,15 @@ in die ene sessie en niet in de bot, het netwerk of Railway.
 ## Als er niets meer verstuurd wordt
 
 "Verbonden" op het paneel zegt niets over versturen. Kijk naar **laatst verstuurd** en
-**klaar om te versturen**. Van 23 tot en met 29 december 2026 stond de bot stil terwijl hij
-verbonden was. De vermoedelijke oorzaak is een verzending die nooit antwoord gaf; de
-Railway-logs zijn toen niet nagekeken.
+**klaar om te versturen**. Van 24 tot en met 29 december 2026
+stond de bot stil terwijl hij verbonden was: WhatsApp weigerde elke verzending met
+`bad-request`, naar elk nummer. De bot draaide op Baileys 6.7.24; versie 7 werkt met de
+verborgen identiteiten (lid) die WhatsApp nu gebruikt.
 
 Sindsdien:
 
+- **Baileys 7.** Bij de eerste start bewaart de bot de oude koppeling in `auth-v6-kopie`.
+- **Rustiger opnieuw proberen.** Na een fout wacht hij 1, 5, 15 en daarna steeds 60 minuten.
 - **Tijdslimiet.** Een verzending mag 90 seconden duren (`VERZEND_LIMIET`). Daarna zet de
   bot een nieuwe verbinding op en probeert hij het opnieuw, met hetzelfde bericht-id.
 - **Melding.** Staat er 30 minuten na de verzendtijd nog iets klaar, dan krijg je een

@@ -12,7 +12,7 @@
 // De berichten komen uit ../api/_data.js, precies hetzelfde bestand dat de site en
 // de Vercel-cron gebruiken. Eén bron, geen tweede kopie die uit de pas kan lopen.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, rmSync, cpSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { setDefaultResultOrder } from 'node:dns';
@@ -94,6 +94,13 @@ const VERZEND_LIMIET = Number(process.env.VERZEND_LIMIET ?? 90);
 const WACHTRIJ_ALARM_NA = Number(process.env.WACHTRIJ_ALARM_MINUTEN ?? 30);
 let wachtrijGemeldOp = null;
 
+// Na een mislukte poging steeds langer wachten. Van 24 tot en met 29 december 2026
+// probeerde de bot het elke minuut opnieuw terwijl WhatsApp alles weigerde. Dat levert
+// niets op en is precies het gedrag waarop een nummer geblokkeerd kan worden.
+const WACHT_NA_FOUT = [1, 5, 15, 60];   // minuten
+let mislukt = 0;
+let nietVoor = 0;
+
 // ---- hulpjes -------------------------------------------------------------
 
 let laatsteQR = null;
@@ -118,6 +125,13 @@ for (const kanaal of ['log', 'error', 'warn']) {
     echt(...a);
   };
 }
+
+// "bad-request" alleen zegt niet welk verzoek geweigerd werd. De code en de plek erbij wel.
+const foutTekst = (e) => [
+  e.message,
+  e.data != null && typeof e.data !== 'object' ? `code ${e.data}` : null,
+  String(e.stack || '').split('\n').slice(1, 5).map((r) => r.trim().match(/^at (?:async )?([^\s(]+)/)?.[1]).filter(Boolean).join(' < '),
+].filter(Boolean).join(' | ');
 
 const log = (...a) => console.log(new Date().toISOString().slice(0, 19).replace('T', ' '), ...a);
 
@@ -383,7 +397,8 @@ async function verstuurMetLimiet(naar, tekst, opties = {}) {
     if (e.limiet) {
       log(`verzending naar ${kort(naar)} hangt; verbinding wordt opnieuw opgezet`);
       verbonden = false;
-      try { dezeSok.end(e); } catch (fout) { log('verbinding verbreken mislukt:', fout.message); }
+      Promise.resolve().then(() => dezeSok.end(e))
+        .catch((fout) => log('verbinding verbreken mislukt:', fout.message));
     }
     throw e;
   } finally {
@@ -415,9 +430,10 @@ async function controleerWachtrij() {
 //
 // Dit gebeurt altijd ná het wegschrijven van de stand: mislukt een kopie, dan mag dat
 // er nooit voor zorgen dat het bericht naar de hoofdontvanger opnieuw wordt verstuurd.
-async function stuurKopieen(tekst, kop, dag = null) {
+async function stuurKopieen(tekst, kop, dag = null, titel = undefined) {
+  let kopieFout = null;
   for (const mee of MEELEZERS) {
-    if (!verbonden) { log(`geen verbinding, kopie naar ${mee} overgeslagen`); continue; }
+    if (!verbonden) { log(`geen verbinding, kopie naar ${mee} overgeslagen`); kopieFout = 'geen verbinding'; continue; }
     try {
       await new Promise((r) => setTimeout(r, 2000));
       const kopie = await verstuurMetLimiet(mee, tekst);
@@ -426,10 +442,11 @@ async function stuurKopieen(tekst, kop, dag = null) {
       }
       log(`kopie verstuurd naar ${mee}`);
     } catch (e) {
-      log(`kopie naar ${mee} mislukt (${CONFIG.naam} heeft het bericht wel): ${e.message}`);
+      kopieFout = e.message;
+      log(`kopie naar ${kort(mee)} mislukt: ${foutTekst(e)}`);
     }
   }
-  await meldAanJezelf(`${kop}\n\n${tekst}`);
+  await meldAanJezelf(`${kop}${kopieFout ? ` - kopie naar jou mislukt: ${kopieFout}` : ''}\n\n${tekst}`, { titel });
 }
 
 // Waarschuwt als een bericht na een uur nog niet op zijn toestel is aangekomen.
@@ -605,7 +622,7 @@ function startPaneel() {
         const kop = `dag ${dag}` + (typeof b.dienstenTeGaan === 'number'
           ? `, nog ${b.dienstenTeGaan} diensten` : '') + ' (kopie, niet opnieuw naar ' + CONFIG.naam + ')';
         log(`kopie van dag ${dag} gevraagd via het paneel`);
-        stuurKopieen(tekst, kop, dag).catch((e) => log('kopie mislukt:', e.message));
+        stuurKopieen(tekst, kop, dag, `Kopie, niet naar ${CONFIG.naam}`).catch((e) => log('kopie mislukt:', e.message));
       }
       res.writeHead(302, { Location: '/?k=' + encodeURIComponent(PANEL_TOKEN) });
       res.end();
@@ -778,6 +795,14 @@ if (!NUMMER_OK) {
 
 mkdirSync(AUTH, { recursive: true });
 
+// Eenmalige kopie van de koppeling zoals versie 6 van Baileys die achterliet. Versie 7
+// zet de sessies om naar verborgen identiteiten; met deze kopie kunnen we nog terug.
+const AUTH_V6 = join(DATA, 'auth-v6-kopie');
+if (existsSync(join(AUTH, 'creds.json')) && !existsSync(AUTH_V6)) {
+  try { cpSync(AUTH, AUTH_V6, { recursive: true }); log('kopie van de oude koppeling bewaard in', AUTH_V6); }
+  catch (e) { log('kopie van de oude koppeling mislukt:', e.message); }
+}
+
 // ---- verbinden -----------------------------------------------------------
 
 let sok = null;
@@ -935,6 +960,7 @@ async function probeerTeVersturen(negeerTijd = false) {
   if (!rij.length) return;
   if (!verbonden) { log('nog niet verbonden, ik wacht'); return; }
   if (bezig) return;
+  if (!negeerTijd && Date.now() < nietVoor) return;
   bezig = true;
 
   log(`${rij.length} bericht(en) te versturen: dag ${rij.join(', ')}`);
@@ -968,6 +994,8 @@ async function probeerTeVersturen(negeerTijd = false) {
       const kop = `dag ${dag}` + (typeof o.bericht.dienstenTeGaan === 'number'
         ? `, nog ${o.bericht.dienstenTeGaan} diensten` : '');
       log(`verstuurd (${kop})`);
+      mislukt = 0;
+      nietVoor = 0;
 
       // Direct wegschrijven, per bericht. Valt de verbinding halverwege een
       // inhaalslag weg, dan gaat er niets dubbel als hij terugkomt.
@@ -999,7 +1027,10 @@ async function probeerTeVersturen(negeerTijd = false) {
       }
     }
   } catch (e) {
-    log('VERSTUREN MISLUKT:', e.message);
+    const wacht = WACHT_NA_FOUT[Math.min(mislukt, WACHT_NA_FOUT.length - 1)];
+    mislukt++;
+    nietVoor = Date.now() + wacht * 60000 - 5000;
+    log(`VERSTUREN MISLUKT (${mislukt}x): ${foutTekst(e)}; volgende poging over ${wacht} min`);
     log('de stand blijft staan op wat wel gelukt is; de rest volgt bij de volgende poging');
   } finally {
     bezig = false;
