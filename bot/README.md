@@ -345,6 +345,22 @@ Hoe je vaststelt dat het hier om gaat: kijk of de kopie naar de meelezer wel lee
 Zelfde bot, zelfde seconde, andere ontvanger. Komt die wel goed aan, dan zit het probleem
 in die ene sessie en niet in de bot, het netwerk of Railway.
 
+## Als er niets meer verstuurd wordt
+
+"Verbonden" op het paneel zegt niets over versturen. Kijk naar **laatst verstuurd** en
+**klaar om te versturen**. Van 23 tot en met 29 december 2026 stond de bot stil terwijl hij
+verbonden was. De vermoedelijke oorzaak is een verzending die nooit antwoord gaf; de
+Railway-logs zijn toen niet nagekeken.
+
+Sindsdien:
+
+- **Tijdslimiet.** Een verzending mag 90 seconden duren (`VERZEND_LIMIET`). Daarna zet de
+  bot een nieuwe verbinding op en probeert hij het opnieuw, met hetzelfde bericht-id.
+- **Melding.** Staat er 30 minuten na de verzendtijd nog iets klaar, dan krijg je een
+  ntfy-melding (`WACHTRIJ_ALARM_MINUTEN`), hooguit één per dag.
+
+Een herstart verstuurt alles wat klaarstaat, met 45 seconden ertussen.
+
 ## Als het misgaat
 
 **Verbinding valt weg.** Dat gebeurt; hij probeert vanzelf elke tien seconden opnieuw.

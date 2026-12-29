@@ -14,6 +14,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { setDefaultResultOrder } from 'node:dns';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +82,17 @@ const PAUZE = Number(process.env.INHAAL_PAUZE ?? CONFIG.inhaalPauze ?? 45);
 
 // Voorkomt dat een tweede tik van de klok midden in een inhaalslag begint.
 let bezig = false;
+
+// Langer dan dit mag één verzending niet duren.
+//
+// Op 23 december 2026 viel de bot stil terwijl het paneel "verbonden" bleef melden.
+// Eén verzending die nooit antwoord geeft was daarvoor genoeg: `bezig` bleef dan voor
+// altijd staan en elke volgende tik van de klok stapte meteen weer op.
+const VERZEND_LIMIET = Number(process.env.VERZEND_LIMIET ?? 90);
+
+// Zo lang na de verzendtijd mag er niets meer in de wachtrij staan.
+const WACHTRIJ_ALARM_NA = Number(process.env.WACHTRIJ_ALARM_MINUTEN ?? 30);
+let wachtrijGemeldOp = null;
 
 // ---- hulpjes -------------------------------------------------------------
 
@@ -348,6 +360,57 @@ async function meldAanJezelf(tekst, opties = {}) {
   log('ntfy-melding definitief niet gelukt; het bericht naar ' + CONFIG.naam + ' is wel verstuurd');
 }
 
+// Verstuurt één bericht, met een tijdslimiet. Komt er geen antwoord, dan verbreken we
+// de verbinding: connection.update zet daarna vanzelf een verse op. Een hangende
+// verbinding hergebruiken zou de volgende verzending net zo goed laten hangen.
+async function verstuurMetLimiet(naar, tekst, opties = {}) {
+  const dezeSok = sok;
+  let klok;
+  const limiet = new Promise((_, nee) => {
+    klok = setTimeout(() => {
+      const e = new Error(`geen antwoord van WhatsApp binnen ${VERZEND_LIMIET} seconden`);
+      e.limiet = true;
+      nee(e);
+    }, VERZEND_LIMIET * 1000);
+  });
+
+  try {
+    return await Promise.race([
+      dezeSok.sendMessage(naar + '@s.whatsapp.net', { text: tekst }, opties),
+      limiet,
+    ]);
+  } catch (e) {
+    if (e.limiet) {
+      log(`verzending naar ${kort(naar)} hangt; verbinding wordt opnieuw opgezet`);
+      verbonden = false;
+      try { dezeSok.end(e); } catch (fout) { log('verbinding verbreken mislukt:', fout.message); }
+    }
+    throw e;
+  } finally {
+    clearTimeout(klok);
+  }
+}
+
+// Waarschuwt als er na de verzendtijd nog berichten klaarstaan, wat de reden ook is:
+// geen verbinding, een koppeling die weg is, of een verzending die steeds mislukt.
+// Eén melding per dag.
+async function controleerWachtrij() {
+  if (!WACHTRIJ_ALARM_NA || nuInNL() < UUR * 60 + MINUUT + WACHTRIJ_ALARM_NA) return;
+
+  const vandaag = vandaagISO();
+  const rij = wachtrij();
+  if (!rij.length || wachtrijGemeldOp === vandaag) return;
+  wachtrijGemeldOp = vandaag;
+
+  log(`WAARSCHUWING: ${rij.length} bericht(en) nog niet verstuurd: dag ${rij.join(', ')}`);
+  await meldAanJezelf(
+    `Er staan nog ${rij.length} bericht(en) klaar die niet verstuurd zijn: dag ${rij.join(', ')}.\n\n` +
+    `Verbinding met WhatsApp: ${verbonden ? 'ja' : 'nee'}. ` +
+    `Laatst verstuurd: ${stand().laatstVerstuurd || 'nog niets'}. Kijk op het paneel en in de Railway-logs.`,
+    { titel: `Niets verstuurd naar ${CONFIG.naam}`, tags: ['warning'], priority: 4 }
+  );
+}
+
 // Stuurt dezelfde tekst naar de meelezers en zet er een ntfy-melding bij.
 //
 // Dit gebeurt altijd ná het wegschrijven van de stand: mislukt een kopie, dan mag dat
@@ -357,7 +420,7 @@ async function stuurKopieen(tekst, kop, dag = null) {
     if (!verbonden) { log(`geen verbinding, kopie naar ${mee} overgeslagen`); continue; }
     try {
       await new Promise((r) => setTimeout(r, 2000));
-      const kopie = await sok.sendMessage(mee + '@s.whatsapp.net', { text: tekst });
+      const kopie = await verstuurMetLimiet(mee, tekst);
       if (kopie?.key?.id && kopie.message) {
         verzondenBewaren(kopie.key.id, kopie.message, { dag, ontvanger: mee });
       }
@@ -878,6 +941,9 @@ async function probeerTeVersturen(negeerTijd = false) {
 
   try {
     for (let i = 0; i < rij.length; i++) {
+      // Kan halverwege wegvallen, bijvoorbeeld door een kopie die bleef hangen.
+      if (!verbonden) { log('verbinding weg tijdens het versturen; de rest volgt zodra die terug is'); break; }
+
       const dag = rij[i];
       const s = stand();
       if (s.verstuurd.includes(dag)) continue;
@@ -885,7 +951,16 @@ async function probeerTeVersturen(negeerTijd = false) {
       const o = tekstVoorDag(dag, dagenNu, s.verstuurd.length === 0);
       if (!o) { log(`geen bericht voor dag ${dag}, overgeslagen`); continue; }
 
-      const verzonden = await sok.sendMessage(NUMMER + '@s.whatsapp.net', { text: o.tekst });
+      // Het id leggen we vast vóór het versturen. Hangt de verzending, dan weten we niet
+      // of het bericht toch is aangekomen. De nieuwe poging gebruikt daarom hetzelfde id,
+      // zodat WhatsApp hem als hetzelfde bericht herkent.
+      let berichtId = s.onderweg?.dag === dag ? s.onderweg.id : null;
+      if (!berichtId) {
+        berichtId = '3EB0' + randomBytes(9).toString('hex').toUpperCase();
+        bewaarStand({ ...s, onderweg: { dag, id: berichtId } });
+      }
+
+      const verzonden = await verstuurMetLimiet(NUMMER, o.tekst, { messageId: berichtId });
       if (verzonden?.key?.id && verzonden.message) {
         verzondenBewaren(verzonden.key.id, verzonden.message, { dag, ontvanger: NUMMER });
       }
@@ -964,6 +1039,9 @@ if (NUMMER_OK && !ALLEEN_KOPPELEN && !NU) {
 
   // Elk kwartier nakijken of alles wat de deur uit is ook werkelijk is aangekomen.
   setInterval(() => { controleerAflevering().catch((e) => log('afleverkontrole mislukt:', e.message)); }, 900000);
+
+  // Elke vijf minuten nakijken of er na de verzendtijd nog iets is blijven liggen.
+  setInterval(() => { controleerWachtrij().catch((e) => log('wachtrijcontrole mislukt:', e.message)); }, 300000);
 
   log(`wachtend tot ${String(UUR).padStart(2, '0')}:${String(MINUUT).padStart(2, '0')}`);
 }
