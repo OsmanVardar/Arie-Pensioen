@@ -1,51 +1,63 @@
-// Test de dagelijkse push zonder Vercel.
+// Test de reservemelding zonder Vercel. Er gaat nooit iets de deur uit.
 //
-//   node scripts/testpush.mjs            -> droogloop, verstuurt niets, laat alleen zien wat er zou gebeuren
-//   node scripts/testpush.mjs --echt     -> verstuurt de push van vandaag echt naar ntfy
-//   node scripts/testpush.mjs --dag 42   -> doet alsof het dag 42 is (werkt met beide varianten)
+//   npm test
 
-import handler from '../api/cron.js';
+import { CONFIG } from '../api/_data.js';
 
-const args = process.argv.slice(2);
-const echt = args.includes('--echt');
-const dagIndex = args.indexOf('--dag');
-const forceerDag = dagIndex !== -1 ? Number(args[dagIndex + 1]) : null;
+process.env.CONTROLE_PAUZE_MS = '5';
+process.env.CONTROLE_GEDULD_MS = '40';
+const { default: handler } = await import('../api/cron.js');
 
-const origFetch = globalThis.fetch;
-
-if (!echt) {
-  globalThis.fetch = async (url, opties) => {
-    const body = JSON.parse(opties.body);
-    console.log('\n--- zou POSTen naar ' + url + ' ---\n');
-    console.log('topic  :', body.topic);
-    console.log('titel  :', body.title);
-    console.log('click  :', body.click);
-    for (const a of body.actions) console.log('actie  :', a.label, '->', a.url.slice(0, 110) + (a.url.length > 110 ? '…' : ''));
-    console.log('\nbericht:\n' + body.message + '\n');
-    return { ok: true, status: 200, text: async () => 'ok' };
+const EchteDatum = Date;
+function zetKlok(iso) {
+  const verschil = EchteDatum.parse(iso) - EchteDatum.now();
+  globalThis.Date = class extends EchteDatum {
+    constructor(...a) { super(...(a.length ? a : [EchteDatum.now() + verschil])); }
+    static now() { return EchteDatum.now() + verschil; }
   };
 }
 
-if (forceerDag !== null) {
-  // datum terugrekenen zodat de handler denkt dat het die dag is
-  const { CONFIG } = await import('../api/_data.js');
-  const doel = new Date(Date.parse(CONFIG.pensioendatum + 'T12:00:00Z') - forceerDag * 86400000);
-  const EchtDate = Date;
-  globalThis.Date = class extends EchtDate {
-    constructor(...a) { return a.length ? new EchtDate(...a) : new EchtDate(doel); }
-    static now() { return doel.getTime(); }
-    static parse(s) { return EchtDate.parse(s); }
+let fouten = 0;
+async function geval(naam, { klok = '2026-12-30T07:20:00Z', bot, geheim, header, url = '/api/cron' }, controle) {
+  zetKlok(klok);
+  const meldingen = [];
+  let keer = 0;
+  globalThis.fetch = async (u, o) => {
+    if (String(u).endsWith('/stand')) {
+      const s = bot(keer++);
+      if (s instanceof Error) throw s;
+      return { ok: true, status: 200, json: async () => s };
+    }
+    meldingen.push(JSON.parse(o.body));
+    return { ok: true, status: 200 };
   };
+  if (geheim) process.env.CRON_SECRET = geheim; else delete process.env.CRON_SECRET;
+  let uit;
+  const res = { status(c) { this.c = c; return this; }, json(d) { uit = { code: this.c, ...d }; } };
+  await handler({ headers: { authorization: header }, url }, res);
+
+  const lek = JSON.stringify(uit).includes(CONFIG.telefoon) || /Beste/.test(JSON.stringify(uit));
+  const goed = controle(uit, meldingen) && !lek;
+  if (!goed) fouten++;
+  console.log(`${goed ? 'ok  ' : 'FOUT'} ${naam}: ${JSON.stringify(uit)}${meldingen[0] ? ` -> "${meldingen[0].title}"` : ''}`);
 }
 
-const req = { headers: { host: 'localhost:3000', 'x-forwarded-proto': 'http' }, url: '/api/cron' };
-const res = {
-  status(code) { this._code = code; return this; },
-  json(data) { console.log('antwoord ' + this._code + ':', JSON.stringify(data)); },
-};
+const klaar = { dag: 122, verstuurd: true, wachtrij: [], verbonden: true };
+const open = { dag: 122, verstuurd: false, wachtrij: [123, 122], verbonden: true };
 
-delete process.env.CRON_SECRET;
-await handler(req, res);
+await geval('bot heeft verstuurd', { bot: () => klaar }, (u, m) => !m.length && !u.melding);
+await geval('bot is een tel later', { bot: (n) => (n < 2 ? open : klaar) }, (u, m) => !m.length);
+await geval('bot verstuurt niet', { bot: () => open }, (u, m) => m.length === 1
+  && m[0].message.includes('dag 123') && m[0].message.includes('Nog 122 dagen')
+  && m[0].actions[0].url.startsWith(`https://wa.me/${CONFIG.telefoon}?text=Beste`));
+await geval('bot onbereikbaar', { bot: () => new Error('weg') }, (u, m) => m.length === 1 && m[0].message.includes('niet bereikbaar'));
+await geval('voor de verzendtijd', { klok: '2026-12-30T06:20:00Z', bot: () => open }, (u, m) => !m.length);
+await geval('zomertijd, 09:20', { klok: '2027-04-20T07:20:00Z', bot: () => ({ ...open, dag: 11 }) }, (u, m) => m.length === 1 && u.dag === 11);
+await geval('laatste dag', { klok: '2027-05-01T07:20:00Z', bot: () => open }, (u, m) => m.length === 1 && u.dag === 0);
+await geval('na het pensioen', { klok: '2027-05-03T07:20:00Z', bot: () => open }, (u, m) => !m.length);
+await geval('oude achterdeur', { bot: () => klaar, url: '/api/cron?droog=1&dag=0' }, (u, m) => !m.length && !u.payload && u.dag === 122);
+await geval('sleutel gezet, zonder', { bot: () => open, geheim: 'x' }, (u, m) => u.code === 401 && !m.length);
+await geval('sleutel gezet, met', { bot: () => klaar, geheim: 'x', header: 'Bearer x' }, (u) => u.code === 200);
 
-globalThis.fetch = origFetch;
-if (!echt) console.log('\n(droogloop - er is niets verstuurd. Gebruik --echt om het wel te doen.)\n');
+console.log(fouten ? `\n${fouten} fout(en)` : '\nalles goed');
+process.exit(fouten ? 1 : 0);

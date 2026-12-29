@@ -238,7 +238,7 @@ schrijf(join(siteMap, 'data.js'),
   `window.CONFIG = ${JSON.stringify(gedeeld, null, 2)};\nwindow.BERICHTEN = ${JSON.stringify(schoon)};\n`);
 
 schrijf(join(root, 'api', '_data.js'),
-  `export const CONFIG = ${JSON.stringify({ ...gedeeld, ntfyTopic: config.ntfyTopic, slug: config.slug, siteUrl: config.siteUrl }, null, 2)};\n` +
+  `export const CONFIG = ${JSON.stringify({ ...gedeeld, ntfyTopic: config.ntfyTopic, slug: config.slug, siteUrl: config.siteUrl, botUrl: config.botUrl || '' }, null, 2)};\n` +
   `export const BERICHTEN = ${JSON.stringify(schoon)};\n`);
 
 // alle pagina's en de stijl uit site/ overzetten

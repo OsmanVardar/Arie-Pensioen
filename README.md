@@ -18,14 +18,15 @@ dag 250 tot en met dag 0.
 |---|---|
 | 251 berichten | klaar, ruim 13.000 woorden |
 | site (3 pagina's) | klaar en getest |
-| dagelijkse push | klaar en drooggelopen |
+| dagelijkse berichten | via de WhatsApp-bot op Railway |
+| reservemelding | Vercel, elke ochtend na 08:00 |
 | ploegenrooster | ingelezen, 150 diensten |
 | berichten herschreven voor ploegendienst | ja, alle 251 |
 | telefoonnummer | **nog niet ingevuld** |
 | startdatum | **nog niet gekozen** |
 | gepusht naar GitHub | ja, `OsmanVardar/Arie-Pensioen` (privé) |
 | gedeployed | ja, https://arie-pensioen.vercel.app |
-| `CRON_SECRET` in Vercel | **nog niet ingesteld** |
+| `CRON_SECRET` in Vercel | ingesteld op 29-12-2026 |
 
 ## Hoe het in elkaar zit
 
@@ -39,8 +40,8 @@ scripts/build.mjs   bouwt en controleert alles, vult public/ en api/_data.js
 scripts/audit.mjs   zoekt berichten die van een kantoorritme uitgaan
 scripts/nacheck.mjs controleert de aantallen in de teksten tegen de werkelijkheid
 scripts/rooster-import.mjs leest het ploegenrooster van arie.juliep.de
-scripts/testpush.mjs test de dagelijkse push zonder Vercel
-api/cron.js         de dagelijkse push (cron -> ntfy -> jouw telefoon)
+scripts/testpush.mjs test de reservemelding zonder Vercel
+api/cron.js         de reserve: meldt het als de bot niets verstuurd heeft
 bot/                WhatsApp-bot die automatisch naar Arie stuurt (Pi of VPS)
 public/             wat Vercel serveert. Gegenereerd, niet met de hand bewerken
 ```
@@ -188,11 +189,10 @@ In Vercel bij **Settings → Environment Variables**:
 
 | naam | waarde | omgeving |
 |---|---|---|
-| `CRON_SECRET` | de waarde uit `.secrets-eenmalig.txt` | Production |
+| `CRON_SECRET` | een lange willekeurige waarde | Production |
 
-Deploy daarna nog één keer, want een nieuwe env-variabele geldt pas vanaf de volgende
-deploy. Zonder deze variabele werkt alles ook, maar dan kan iedereen die het adres kent
-`/api/cron` aanroepen. Kwaad kan dat niet — je krijgt hoogstens een dubbele push.
+Vercel stuurt hem zelf mee met de cron; niemand hoeft hem te kennen. Een nieuwe waarde
+geldt pas vanaf de volgende deploy.
 
 ## ntfy op je telefoon
 
@@ -208,33 +208,14 @@ deploy. Zonder deze variabele werkt alles ook, maar dan kan iedereen die het adr
 Wie het topic kent kan berichten naar je sturen, dus hou hem voor jezelf. Dit is de enige
 stap die niemand anders voor je kan doen — zonder dit komt de push nergens aan.
 
-## Testen
-
-Zonder iets te versturen:
+## De reservemelding testen
 
 ```bash
 npm test
 ```
 
-Een specifieke dag bekijken:
-
-```bash
-node scripts/testpush.mjs --dag 42
-```
-
-Echt versturen naar je telefoon:
-
-```bash
-node scripts/testpush.mjs --echt
-```
-
-Na de deploy, met de hand:
-
-```bash
-curl "https://arie-pensioen.vercel.app/api/cron?secret=HET_GEHEIM"
-```
-
-Of eerst kijken wat er zou gebeuren zonder te versturen, door `&droog=1` toe te voegen.
+Speelt alle gevallen na: bot heeft verstuurd, bot is te laat, bot onbereikbaar, zomer- en
+wintertijd. Er gaat niets de deur uit.
 
 ## De site
 
@@ -284,14 +265,9 @@ lopen. Verander je hem, dan schuiven ze allebei mee.
 
 ## Over het tijdstip
 
-De cron staat in `vercel.json` op `0 6 * * *`, dus 06:00 UTC: 08:00 in de zomertijd en
-07:00 in de wintertijd.
-
-Op het gratis Hobby-plan is dat **ongeveer** op tijd — Vercel start de run binnen het uur
-na het ingestelde tijdstip. Voor een ochtendberichtje prima. Wil je het op de minuut,
-maak dan een gratis account op [cron-job.org](https://cron-job.org), laat die dagelijks
-`https://arie-pensioen.vercel.app/api/cron?secret=HET_GEHEIM` aanroepen, en haal het
-`crons`-blok uit `vercel.json`.
+De bot verstuurt om 08:00. De reservecontrole staat in `vercel.json` op `0 7 * * *` UTC:
+vanaf 08:00 in de wintertijd en vanaf 09:00 in de zomertijd. Op het gratis Hobby-plan
+start Vercel hem ergens binnen het uur daarna.
 
 ## Berichten aanpassen
 

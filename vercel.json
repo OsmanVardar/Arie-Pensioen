@@ -3,10 +3,15 @@
   "framework": null,
   "buildCommand": "echo geen build op Vercel - public/ en api/_data.js worden lokaal gegenereerd",
   "outputDirectory": "public",
+  "functions": {
+    "api/cron.js": {
+      "maxDuration": 300
+    }
+  },
   "crons": [
     {
       "path": "/api/cron",
-      "schedule": "0 6 * * *"
+      "schedule": "0 7 * * *"
     }
   ],
   "headers": [

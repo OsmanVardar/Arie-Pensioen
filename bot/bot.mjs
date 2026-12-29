@@ -73,9 +73,26 @@ const TZ = CONFIG.tijdzone || 'Europe/Amsterdam';
 // Networking > Generate Service Domain. Zet Railway zelf een PORT, dan wint die.
 // Draai je dit thuis en wil je geen poort open, zet dan PANEL_UIT=1.
 const PORT = process.env.PANEL_UIT ? 0 : Number(process.env.PORT || 8080);
-const PANEL_TOKEN = process.env.PANEL_TOKEN || '';
 const PANEL_AAN = PORT > 0;
-const PANEL_URL = process.env.PANEL_URL || '';
+const PANEL_URL = process.env.PANEL_URL
+  || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : '');
+
+// De sleutel van het paneel. Staat er geen PANEL_TOKEN, dan maakt de bot er zelf een en
+// bewaart die op het volume. Eerder was het paneel in dat geval gewoon open, en zo heeft
+// het vier maanden gestaan: iedereen met het adres kon berichten naar Arie sturen.
+function paneelSleutel() {
+  if (process.env.PANEL_TOKEN) return process.env.PANEL_TOKEN;
+  const pad = join(DATA, 'paneel-sleutel.txt');
+  try {
+    const bestaand = readFileSync(pad, 'utf8').trim();
+    if (bestaand.length >= 24) return bestaand;
+  } catch { /* bestaat nog niet */ }
+  const nieuw = randomBytes(24).toString('base64url');
+  try { writeFileSync(pad, nieuw + '\n', { encoding: 'utf8', mode: 0o600 }); }
+  catch (e) { console.error('paneelsleutel niet bewaard, hij verandert bij elke start:', e.message); }
+  return nieuw;
+}
+const PANEL_TOKEN = paneelSleutel();
 
 // Seconden tussen twee ingehaalde berichten.
 const PAUZE = Number(process.env.INHAAL_PAUZE ?? CONFIG.inhaalPauze ?? 45);
@@ -572,7 +589,17 @@ function startPaneel() {
       return;
     }
 
-    if (PANEL_TOKEN && url.searchParams.get('k') !== PANEL_TOKEN) {
+    // Voor de reservemelding op Vercel (api/cron.js). Openbaar, dus alleen dagnummers:
+    // geen nummers, geen teksten.
+    if (url.pathname === '/stand') {
+      const dag = dagenTot(vandaagISO());
+      const rij = wachtrij(true);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ dag, verstuurd: !rij.includes(dag), wachtrij: rij, verbonden }));
+      return;
+    }
+
+    if (url.searchParams.get('k') !== PANEL_TOKEN) {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Niets te zien hier.');
       return;
@@ -587,6 +614,20 @@ function startPaneel() {
         bewaarStand({ ...st, verstuurd: st.verstuurd.filter((d) => d !== dag) });
         log(`dag ${dag} weer in de wachtrij gezet op verzoek via het paneel`);
         probeerTeVersturen(true).catch((e) => log('opnieuw versturen mislukt:', e.message));
+      }
+      res.writeHead(302, { Location: '/?k=' + encodeURIComponent(PANEL_TOKEN) });
+      res.end();
+      return;
+    }
+
+    // Zelf met de hand verstuurd, bijvoorbeeld via de reservemelding. Zonder dit stuurt
+    // de bot hem later alsnog en krijgt Arie hetzelfde bericht twee keer.
+    if (url.pathname === '/zelf-verstuurd' && req.method === 'POST') {
+      const dag = Number(url.searchParams.get('dag'));
+      const st = stand();
+      if (wachtrij(true).includes(dag)) {
+        bewaarStand({ ...st, verstuurd: [...st.verstuurd, dag] });
+        log(`dag ${dag} is met de hand verstuurd; de bot slaat hem over`);
       }
       res.writeHead(302, { Location: '/?k=' + encodeURIComponent(PANEL_TOKEN) });
       res.end();
@@ -736,6 +777,10 @@ ${qrSvg ? `<div class="kaart"><b>Scan met WhatsApp</b><p style="opacity:.7;font-
   <dt>ontvanger</dt><dd>+${NUMMER.slice(0, 4)}&hellip;${NUMMER.slice(-3)}</dd>
   ${MEELEZERS.length ? `<dt>kopie ook naar</dt><dd>${MEELEZERS.map((n) => '+' + n.slice(0, 4) + '&hellip;' + n.slice(-3)).join(', ')}</dd>` : ''}
 </dl></div>
+${rij.length ? `<div class="kaart"><dt>zelf al verstuurd?</dt>
+<p style="font-size:.9rem;margin:.4rem 0">Heb je een bericht met de hand gestuurd, geef dat dan hier aan. Anders stuurt de bot hem later nog een keer.</p>
+${rij.map((d) => `<form method="post" action="/zelf-verstuurd?k=${encodeURIComponent(PANEL_TOKEN)}&amp;dag=${d}" style="display:inline"><button type="submit" style="font:inherit;font-size:.85rem;padding:.4rem .7rem;margin:.2rem;border:1px solid currentColor;border-radius:8px;background:none;color:inherit;cursor:pointer">dag ${d}</button></form>`).join('')}
+</div>` : ''}
 <div class="kaart"><dt>als er niets aankomt</dt>
 <p style="font-size:.9rem;margin:.4rem 0">Eén vinkje betekent: WhatsApp heeft het bericht aangenomen, maar zijn
 telefoon heeft het niet opgehaald. Twee vinkjes betekent afgeleverd. Hierboven staat wat WhatsApp
@@ -774,7 +819,10 @@ ${rijenVerstuurd(s).map((h) => `<tr>
 <div class="kaart"><dt>bericht van vandaag</dt>
 <pre>${(u.tekst || u.reden || '').replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]))}</pre></div>
 </html>`);
-  }).listen(PORT, () => log(`statuspaneel op poort ${PORT}`));
+  }).listen(PORT, () => {
+    log(`statuspaneel op poort ${PORT}`);
+    log(`paneel openen: ${PANEL_URL || `http://localhost:${PORT}`}/?k=${PANEL_TOKEN}`);
+  });
 }
 
 // ---- controles vooraf ----------------------------------------------------

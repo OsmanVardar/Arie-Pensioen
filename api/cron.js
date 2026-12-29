@@ -1,123 +1,97 @@
 import { CONFIG, BERICHTEN } from './_data.js';
 
+// De reserve. Draait elke ochtend na de verzendtijd, los van Railway.
+//
+// Heeft de bot het bericht van vandaag verstuurd, dan gebeurt er niets. Zo niet, of is de
+// bot onbereikbaar, dan krijg jij een melding met een knop die WhatsApp opent met de
+// tekst er al in.
+//
+// Dit adres is openbaar en neemt daarom geen opdrachten aan: geen dag kiezen, geen
+// droogloop, en in het antwoord geen teksten of nummers. Eerder kon iedereen hier met
+// ?droog=1&dag=0 het laatste bericht en Aries nummer opvragen.
+
 const NTFY = 'https://ntfy.sh';
+const PAUZE = Number(process.env.CONTROLE_PAUZE_MS ?? 20000);
+const GEDULD = Number(process.env.CONTROLE_GEDULD_MS ?? 240000);
+
+const wacht = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function vraagBot(botUrl) {
+  try {
+    const r = await fetch(`${botUrl}/stand`, { signal: AbortSignal.timeout(10000) });
+    if (!r.ok) return { fout: `bot antwoordt met ${r.status}` };
+    const s = await r.json();
+    if (typeof s.verstuurd !== 'boolean') return { fout: 'bot geeft een onbekend antwoord' };
+    return s;
+  } catch {
+    return { fout: 'bot is niet bereikbaar' };
+  }
+}
 
 export default async function handler(req, res) {
-  // ---- toegang -----------------------------------------------------------
-  // Vercel Cron stuurt zelf "Authorization: Bearer <CRON_SECRET>" mee zodra de
-  // env-variabele CRON_SECRET bestaat. Een externe cron mag ?secret=... gebruiken.
+  // Bestaat CRON_SECRET in Vercel, dan stuurt Vercel hem zelf mee en komt niemand anders binnen.
   const geheim = process.env.CRON_SECRET;
-  const params = new URL(req.url, 'http://x').searchParams;
-
-  if (geheim) {
-    const viaHeader = req.headers.authorization === `Bearer ${geheim}`;
-    const viaQuery = params.get('secret') === geheim;
-    if (!viaHeader && !viaQuery) {
-      res.status(401).json({ fout: 'geen toegang' });
-      return;
-    }
-  }
-
-  const droog = params.get('droog') === '1';
-  const tijdzone = CONFIG.tijdzone || 'Europe/Amsterdam';
-  const nummer = (process.env.ARIE_TELEFOON || CONFIG.telefoon || '').replace(/[^0-9]/g, '');
-  const topic = process.env.NTFY_TOPIC || CONFIG.ntfyTopic;
-
-  if (!topic) {
-    res.status(500).json({ fout: 'geen ntfy-topic ingesteld' });
+  if (geheim && req.headers.authorization !== `Bearer ${geheim}`) {
+    res.status(401).json({ fout: 'geen toegang' });
     return;
   }
 
-  // ---- welke dag is het ---------------------------------------------------
+  const tijdzone = CONFIG.tijdzone || 'Europe/Amsterdam';
+  const topic = process.env.NTFY_TOPIC || CONFIG.ntfyTopic;
+  const nummer = (process.env.ARIE_TELEFOON || CONFIG.telefoon || '').replace(/[^0-9]/g, '');
+
   const vandaag = new Intl.DateTimeFormat('en-CA', {
     timeZone: tijdzone, year: 'numeric', month: '2-digit', day: '2-digit',
   }).format(new Date());
-
-  const dagen = Math.round(
+  const dag = Math.round(
     (Date.parse(CONFIG.pensioendatum + 'T12:00:00Z') - Date.parse(vandaag + 'T12:00:00Z')) / 86400000
   );
 
-  // het aftellen kan later beginnen dan het eerste bericht
-  const overslaanTot = params.get('dag') !== null ? null : CONFIG.startDag;
-  const doelDag = params.get('dag') !== null ? Number(params.get('dag')) : dagen;
+  const bericht = dag <= CONFIG.startDag ? BERICHTEN.find((b) => b.dag === dag) : null;
+  if (!bericht) { res.status(200).json({ dag, melding: false, reden: 'geen bericht vandaag' }); return; }
 
-  if (overslaanTot !== null && dagen > overslaanTot) {
-    res.status(200).json({
-      verstuurd: false,
-      reden: `aftellen begint op ${CONFIG.startdatum} (dag ${CONFIG.startDag})`,
-      datum: vandaag, dagen,
-    });
-    return;
+  // Voor de verzendtijd valt er niets te missen.
+  const klok = new Intl.DateTimeFormat('nl-NL', {
+    timeZone: tijdzone, hour: '2-digit', minute: '2-digit', hour12: false,
+  }).formatToParts(new Date());
+  const minuten = Number(klok.find((p) => p.type === 'hour').value) * 60
+    + Number(klok.find((p) => p.type === 'minute').value);
+  const [uur, minuut] = String(CONFIG.verstuurTijd || '08:00').split(':').map(Number);
+  if (minuten < uur * 60 + minuut) { res.status(200).json({ dag, melding: false, reden: 'nog te vroeg' }); return; }
+
+  // In de wintertijd kan deze controle om 08:00 precies beginnen, tegelijk met de bot.
+  // Daarom een paar minuten geduld voordat we alarm slaan.
+  const einde = Date.now() + GEDULD;
+  let stand = await vraagBot(CONFIG.botUrl);
+  while (stand.verstuurd !== true && Date.now() < einde) {
+    await wacht(PAUZE);
+    stand = await vraagBot(CONFIG.botUrl);
   }
+  if (stand.verstuurd === true) { res.status(200).json({ dag, melding: false, reden: 'bot heeft verstuurd' }); return; }
 
-  const bericht = BERICHTEN.find((b) => b.dag === doelDag);
-  if (!bericht) {
-    res.status(200).json({ verstuurd: false, reden: 'geen bericht voor deze dag', datum: vandaag, dagen: doelDag });
-    return;
-  }
+  const reden = stand.fout || (stand.verbonden ? 'bot is verbonden, maar verstuurt niet' : 'bot heeft geen verbinding met WhatsApp');
+  const gemist = (stand.wachtrij || []).filter((d) => d !== dag);
+  const tekst = CONFIG.introTekst && dag === CONFIG.startDag ? CONFIG.introTekst : bericht.tekst;
 
-  // het introblok hoort alleen bij het allereerste bericht dat verstuurd wordt
-  const tekst = CONFIG.introTekst && bericht.dag === CONFIG.startDag
-    ? CONFIG.introTekst
-    : bericht.tekst;
-
-  // ---- links en titel ----------------------------------------------------
-  const proto = (req.headers['x-forwarded-proto'] || 'https').split(',')[0];
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  const siteUrl = CONFIG.siteUrl || `${proto}://${host}/${CONFIG.slug}/`;
-  const waUrl = `https://wa.me/${nummer}?text=${encodeURIComponent(tekst)}`;
-
-  let titel;
-  if (bericht.dag === 0) {
-    titel = `${CONFIG.naam} is vandaag met pensioen`;
-  } else {
-    titel = `Nog ${bericht.dag} ${bericht.dag === 1 ? 'dag' : 'dagen'}`;
-    if (typeof bericht.dienstenTeGaan === 'number') {
-      titel += ` en ${bericht.dienstenTeGaan} ${bericht.dienstenTeGaan === 1 ? 'dienst' : 'diensten'}`;
-    }
-    titel += ` - bericht voor ${CONFIG.naam}`;
-  }
-
-  const tags = ['calendar'];
-  if (bericht.mijlpalen?.length) tags.push('star');
-
-  const payload = {
+  const melding = {
     topic,
-    title: titel,
-    message: tekst,
-    priority: 4,
-    tags,
-    click: siteUrl,
-    actions: [
-      { action: 'view', label: 'Openen in WhatsApp', url: waUrl, clear: true },
-      { action: 'view', label: 'Site openen', url: siteUrl },
-    ],
+    title: `${CONFIG.naam} heeft dag ${dag} nog niet gehad`,
+    message: `Reden: ${reden}.${gemist.length ? ` Ook nog niet verstuurd: dag ${gemist.join(', ')}.` : ''}\n`
+      + 'Tik op de knop en verstuur hem zelf. Geef dat daarna aan op het paneel, anders stuurt de bot hem later ook.'
+      + `\n\n${tekst}`,
+    priority: 5,
+    tags: ['warning'],
+    actions: [{ action: 'view', label: 'Openen in WhatsApp', url: `https://wa.me/${nummer}?text=${encodeURIComponent(tekst)}`, clear: true }],
   };
 
-  if (droog) {
-    res.status(200).json({ verstuurd: false, droog: true, dagen: bericht.dag, titel, payload });
-    return;
-  }
-
-  // ---- pushen ------------------------------------------------------------
   try {
-    const antwoord = await fetch(NTFY, {
+    const r = await fetch(NTFY, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(melding),
     });
-
-    if (!antwoord.ok) {
-      const body = await antwoord.text();
-      res.status(502).json({ verstuurd: false, status: antwoord.status, body: body.slice(0, 500) });
-      return;
-    }
-
-    res.status(200).json({
-      verstuurd: true, dagen: bericht.dag, datum: vandaag, titel,
-      dienst: bericht.dienst ?? null, mijlpalen: bericht.mijlpalen ?? [],
-    });
-  } catch (e) {
-    res.status(502).json({ verstuurd: false, fout: String(e) });
+    res.status(r.ok ? 200 : 502).json({ dag, melding: r.ok, reden });
+  } catch {
+    res.status(502).json({ dag, melding: false, reden: 'ntfy is niet bereikbaar' });
   }
 }

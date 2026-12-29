@@ -52,7 +52,7 @@ elke nieuwe deploy. Dan moet je elke keer opnieuw koppelen.
 
 | naam | waarde |
 |---|---|
-| `PANEL_TOKEN` | de waarde uit `.secrets-eenmalig.txt` |
+| `PANEL_TOKEN` | optioneel; zonder deze maakt de bot zelf een sleutel |
 | `STUURUUR` | optioneel, standaard `8` |
 | `STUURMINUUT` | optioneel, standaard `0` |
 
@@ -66,6 +66,9 @@ elke nieuwe deploy. Dan moet je elke keer opnieuw koppelen.
 ```
 https://JOUW-ADRES.up.railway.app/?k=HET_PANEL_TOKEN
 ```
+
+Het volledige adres met sleutel staat bij elke start in de logs, op de regel
+`paneel openen:`.
 
 Daar staat een QR-code. Scan die met **WhatsApp → Instellingen → Gekoppelde apparaten →
 Apparaat koppelen**. De pagina slaat daarna om naar "verbonden" en de sessie staat op het
@@ -122,9 +125,9 @@ Datzelfde adres is ook je controlepaneel. Je ziet er:
 - wanneer er voor het laatst iets verstuurd is, en hoeveel in totaal
 - de volledige tekst die vandaag de deur uit gaat
 
-Zonder `?k=` krijg je een 404, dus deel dat adres niet. Er is één uitzondering:
-`/gezond` is altijd bereikbaar zonder sleutel, want Railway gebruikt dat om te kijken of
-de service nog leeft.
+Zonder `?k=` krijg je een 404, dus deel dat adres niet. Er zijn twee uitzonderingen:
+`/gezond`, waarmee Railway kijkt of de service nog leeft, en `/stand`, waarmee Vercel
+kijkt of het bericht van vandaag weg is. Daar staan alleen dagnummers in.
 
 Raakt de koppeling ooit kwijt, dan verschijnt daar vanzelf weer een QR-code. Je hoeft dan
 niet bij de server te kunnen: gewoon de pagina openen en opnieuw scannen.
@@ -217,17 +220,14 @@ Meekijken:
 journalctl -u arie -f
 ```
 
-## Zet de Vercel-cron uit
+## De reserve op Vercel
 
-Zodra de bot draait, krijgt Arie zijn berichtje van de bot. De Vercel-cron stuurt
-daarnaast nog steeds een push naar jouw telefoon met een WhatsApp-knop eronder — en dan
-is de verleiding groot om hem nóg een keer te sturen.
+Elke ochtend na de verzendtijd vraagt Vercel aan de bot of het bericht weg is. Zo ja, dan
+hoor je niets. Zo niet, of is de bot onbereikbaar, dan krijg je een ntfy-melding met een
+knop die WhatsApp opent met de tekst er al in.
 
-De bot stuurt zelf al een korte bevestiging naar hetzelfde ntfy-topic ("Verstuurd naar
-Arie"), dus je blijft zien dat het goed gegaan is.
-
-Haal daarom het `crons`-blok uit `vercel.json` en deploy opnieuw, of zet de cron uit in
-Vercel bij **Settings → Cron Jobs**.
+Heb je hem zelf verstuurd, geef dat dan aan op het paneel bij **zelf al verstuurd?**.
+Anders stuurt de bot hem later nog een keer.
 
 ## "Wachten op dit bericht" op je eigen telefoon
 
